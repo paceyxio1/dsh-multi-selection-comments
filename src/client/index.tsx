@@ -9,6 +9,15 @@ import { currentSessionId } from './current-session.ts'
 import { isChinese } from './locale.ts'
 import { installBrowserAnnotator } from './browser-annotator.ts'
 import {
+  DEFAULT_SCOPE_PREFERENCES,
+  SETTINGS_NAMESPACE,
+  scopePreferencesFromSnapshot,
+  type ConfigFormsLike,
+  type ScopeKey,
+  type ScopePreferences,
+} from './preferences.ts'
+import { ScopeSettingsSection } from './settings-section.tsx'
+import {
   commentCountLabel,
   composeSubmission,
   ensureEmptyDraftSentinel,
@@ -46,6 +55,13 @@ interface PendingState {
 }
 
 const pendingStore = createSnapshotStore<PendingState>({ bySession: {} })
+
+/** Effective enable-scope preferences; replaced whenever the Host form publishes. */
+let activeScopePreferences: ScopePreferences = { ...DEFAULT_SCOPE_PREFERENCES }
+
+function scopeEnabled(scope: ScopeKey): boolean {
+  return activeScopePreferences[scope]
+}
 
 function reportSentFallback(reason: string): void {
   // The keyed sent-bubble override does not win the seat in current DSH builds;
@@ -678,7 +694,15 @@ function sidebarSource(element: Element): string | undefined {
   return entry || undefined
 }
 
-function selectionContext(selection: Selection): { text: string; rect: DOMRect; source?: string } | null {
+interface SelectionContext {
+  text: string
+  rect: DOMRect
+  /** Which enable-scope controls whether the comment box appears here. */
+  scope: ScopeKey
+  source?: string
+}
+
+function selectionContext(selection: Selection): SelectionContext | null {
   if (selection.isCollapsed || selection.rangeCount === 0) return null
   const text = selection.toString().trim()
   if (!text) return null
@@ -689,6 +713,7 @@ function selectionContext(selection: Selection): { text: string; rect: DOMRect; 
   if (element.closest(`.${POPUP_CLASS}, input, textarea, [contenteditable="true"]`)) return null
 
   const inConversation = Boolean(element.closest('[data-conversation-scroll]'))
+  let scope: ScopeKey
   let source: string | undefined
   if (inConversation) {
     // Only assistant answers are quotable: Think blocks, tool output and user
@@ -696,34 +721,46 @@ function selectionContext(selection: Selection): { text: string; rect: DOMRect; 
     const row = element.closest<HTMLElement>('[data-chat-flow-kind]')
     if (!row || row.dataset.chatFlowKind !== 'assistant-step') return null
     if ([...row.querySelectorAll<HTMLElement>('[data-variant="think"]')].some((think) => range.intersectsNode(think))) return null
+    scope = 'chat'
   } else if (element.closest(SIDEBAR_TEXT_SELECTOR)) {
     // Sidebar file previews get the same comment affordance, tagged with the
     // file they show so the model can tell which document is being discussed.
     source = sidebarSource(element)
+    scope = 'sidebar'
   } else {
     return null
   }
 
   const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return null
-  return source ? { text, rect, source } : { text, rect }
+  return source ? { text, rect, scope, source } : { text, rect, scope }
 }
 
-function installSelectionAction(ctx: ClientContext): () => void {
-  if (typeof document === 'undefined') return () => {}
+interface SelectionActionHandle {
+  /** Remove listeners, popup and styles owned by the selection action. */
+  dispose(): void
+  /** Re-check the open popup against the current enable scopes. */
+  refresh(): void
+}
+
+function installSelectionAction(ctx: ClientContext, enabled: (scope: ScopeKey) => boolean): SelectionActionHandle {
+  if (typeof document === 'undefined') return { dispose: () => {}, refresh: () => {} }
   const removeStyle = installStyle()
   let popup: HTMLDivElement | null = null
+  let popupScope: ScopeKey | null = null
   let frame = 0
 
   const dismiss = () => {
     popup?.remove()
     popup = null
+    popupScope = null
   }
 
-  const show = (text: string, rect: DOMRect, source?: string) => {
+  const show = (text: string, rect: DOMRect, scope: ScopeKey, source?: string) => {
     dismiss()
     const sessionId = currentSessionId(ctx) as SessionId | undefined
     if (!sessionId) return
+    popupScope = scope
     const chinese = isChinese()
     popup = document.createElement('div')
     popup.className = POPUP_CLASS
@@ -772,6 +809,12 @@ function installSelectionAction(ctx: ClientContext): () => void {
     })
     cancel.addEventListener('click', dismiss)
     add.addEventListener('click', () => {
+      // The scope this popup was opened for may have been switched off from
+      // Settings while the popup stayed open; never add then.
+      if (!enabled(scope)) {
+        dismiss()
+        return
+      }
       // Re-resolve at click time: the composer's session may have changed
       // between the selection and the click, and the pending chip renders for
       // the composer's current session only.
@@ -792,7 +835,9 @@ function installSelectionAction(ctx: ClientContext): () => void {
     frame = 0
     const selection = window.getSelection()
     const context = selection ? selectionContext(selection) : null
-    if (context) show(context.text, context.rect, context.source)
+    // A scope switched off in Settings stays silent: no comment box is shown
+    // there until it is switched on again.
+    if (context && enabled(context.scope)) show(context.text, context.rect, context.scope, context.source)
   }
   const schedule = () => {
     if (!frame) frame = requestAnimationFrame(update)
@@ -808,28 +853,87 @@ function installSelectionAction(ctx: ClientContext): () => void {
 
   document.addEventListener('pointerup', onPointerUp)
   document.addEventListener('pointerdown', outside, true)
-  return () => {
-    if (frame) cancelAnimationFrame(frame)
-    document.removeEventListener('pointerup', onPointerUp)
-    document.removeEventListener('pointerdown', outside, true)
-    dismiss()
-    removeStyle()
+  return {
+    dispose: () => {
+      if (frame) cancelAnimationFrame(frame)
+      document.removeEventListener('pointerup', onPointerUp)
+      document.removeEventListener('pointerdown', outside, true)
+      dismiss()
+      removeStyle()
+    },
+    refresh: () => {
+      if (popup !== null && popupScope !== null && !enabled(popupScope)) dismiss()
+    },
   }
 }
 
 export function apply(ctx: ClientContext): void {
-  ctx.effect(() => installSelectionAction(ctx), 'multi-selection-comments: selection comments')
+  let refreshSelection: (() => void) | undefined
+  let refreshBrowser: (() => void) | undefined
+  ctx.effect(() => {
+    const handle = installSelectionAction(ctx, scopeEnabled)
+    refreshSelection = handle.refresh
+    return () => {
+      refreshSelection = undefined
+      handle.dispose()
+    }
+  }, 'multi-selection-comments: selection comments')
   // Sidebar browser pages join the same pending list, so a page annotation and a
   // transcript quote are sent as one envelope.
-  ctx.effect(
-    () => installBrowserAnnotator(
+  ctx.effect(() => {
+    const handle = installBrowserAnnotator(
       () => currentSessionId(ctx) as SessionId | undefined,
       (sessionId, selectedText, userComment, source) => {
         addPendingComment(sessionId as SessionId, selectedText, userComment, source)
       },
-    ),
-    'multi-selection-comments: sidebar browser annotator',
-  )
+      () => scopeEnabled('browser'),
+    )
+    refreshBrowser = handle.refresh
+    return () => {
+      refreshBrowser = undefined
+      handle.dispose()
+    }
+  }, 'multi-selection-comments: sidebar browser annotator')
+
+  // Enable scopes live in the Host settings document under the entry id
+  // `multi-selection-comments`. They arrive through ctx.configForms; when a
+  // deployment does not provide that service every scope stays enabled, as
+  // before. Writes come from the settings page registered below.
+  ctx.inject(['configForms'], (prefsCtx) => {
+    const forms = (prefsCtx as unknown as { configForms?: ConfigFormsLike }).configForms
+    if (forms === undefined || typeof forms.get !== 'function') return
+    const form = forms.get<Partial<ScopePreferences>>(SETTINGS_NAMESPACE)
+    const syncPreferences = () => {
+      activeScopePreferences = scopePreferencesFromSnapshot(form.getSnapshot())
+      refreshSelection?.()
+      refreshBrowser?.()
+    }
+    prefsCtx.effect(() => {
+      syncPreferences()
+      const unsubscribe = form.subscribe(syncPreferences)
+      return () => {
+        unsubscribe()
+        activeScopePreferences = { ...DEFAULT_SCOPE_PREFERENCES }
+      }
+    }, 'multi-selection-comments: scope preferences')
+    const whileServed = forms.whileServed
+    if (typeof whileServed === 'function') {
+      prefsCtx.effect(() => whileServed.call(forms, [SETTINGS_NAMESPACE], () =>
+        ctx.slots.inject('settings.section', () =>
+          ctx.slots.register({
+            name: 'settings.section',
+            id: 'multi-selection-comments',
+            order: 60,
+            label: () => (isChinese() ? '划词评论' : 'Selection comments'),
+            inject: () => ({
+              hooks: { scopePreferences: form },
+              setScope: (scope: ScopeKey, enabled: boolean) => form.set(scope, enabled),
+            }),
+          }, ScopeSettingsSection))),
+      'multi-selection-comments: settings section')
+    }
+  })
+
   ctx.slots.inject('conversation.input.dock', () =>
     ctx.slots.register(
       {

@@ -33,6 +33,7 @@
 - 发送后的聊天记录以右对齐胶囊展示，不直接暴露结构化 XML。
 - 仅在 AI 正式输出中触发；Think 思考过程、工具输出、用户消息、输入框、可编辑区域和 steering 消息均不会触发。
 - 中文和英文界面文案会跟随 DSH 页面语言。
+- 可以在 DSH「设置 → 划词评论」中按区域启用或停用划词：对话消息、侧栏文件、侧栏浏览器。
 
 ## Windows 本地安装
 
@@ -73,6 +74,20 @@ dsh --profile web --dump-config | Select-String dsh-plugin-multi-selection-comme
 3. 对其他文字重复操作；输入框上方会显示选中内容数量胶囊。
 4. 在主输入框中填写你的正文并发送。
 
+### 启用范围设置
+
+打开 DSH「设置 → 划词评论」，可以分别开关三个启用范围（需要 DSH 0.3.0 及以上）：
+
+| 选项 | 作用 |
+| --- | --- |
+| 对话消息 | 在 AI 回复中划词时弹出评论框 |
+| 侧栏文件 | 在侧栏的文件预览、变更审阅和文件树中划词时弹出评论框 |
+| 侧栏浏览器 | 在侧栏打开的网页上显示地址栏标注按钮 |
+
+- 三项默认全部开启，与旧版本行为一致。
+- 切换立即生效，无需重启；设置保存在 DSH 的 Host 设置文档中（插件条目 `multi-selection-comments` 的 `chat`、`sidebar`、`browser` 字段），桌面端和 Web 端共用。
+- 关闭某个范围只会停用在该区域**发起**新的划词评论；已发送消息里的引用胶囊、聊天记录渲染以及输入框上方的待发送胶囊不受影响，之前已经添加的内容仍可正常发送。
+- 该设置页依赖 DSH 0.3.0 引入的 `configForms` 设置服务；在更老的 DSH 上不会出现该页面，三个范围按默认全部开启运行。
 ### 侧栏网页元素标注
 
 1. 在侧栏用浏览器打开一个网页，地址栏右侧会出现一个聊天气泡图标（仅桌面端）。
@@ -101,7 +116,7 @@ npm run build
 
 ## 兼容性
 
-插件使用 DSH Web 的 `conversation.input.dock` 插槽，并依赖会话 DOM 上的 `data-conversation-scroll` 与 `data-chat-flow-kind` 标记。侧栏划词依赖右侧栏文件预览的 `data-document-preview`、`data-textpreview-body`、`data-document-markdown`、`data-code-preview`、`data-html-preview`、`data-image-preview`，本轮改动差异面板的 `data-changes-review`、`data-review-view`、`data-diff-line`，以及文件树的 `data-files-body` 标记；这些标记缺失时侧栏划词会静默失效，会话内划词不受影响。使用 DSH `0.1.0-rc.6` 客户端包进行类型检查，同时兼容 DSH `0.2.0-rc.2` 的会话选择接口与独立 snapshot store 模块。新版通过 `uiSession.adapter.current` 获取当前会话，旧版保留 `sessions.list.current` 回退。DSH 0.2 的输入框是 Lexical 富文本，Enter 与发送按钮都走包内部的 keyboard 门面（`keyboard.submit(mode, source)`）而不是 `inputActions.submit`，且该门面明确不跨插件边界，因此插件在**捕获阶段**拦截 `keydown`（Enter）与 `click`（发送按钮），在调用方读取草稿之前把结构化上下文写进输入框；发送按钮通过 `[data-composer-card]` 作用域内以 `_primary` 结尾的类名识别。
+插件使用 DSH Web 的 `conversation.input.dock` 插槽，并依赖会话 DOM 上的 `data-conversation-scroll` 与 `data-chat-flow-kind` 标记。侧栏划词依赖右侧栏文件预览的 `data-document-preview`、`data-textpreview-body`、`data-document-markdown`、`data-code-preview`、`data-html-preview`、`data-image-preview`，本轮改动差异面板的 `data-changes-review`、`data-review-view`、`data-diff-line`，以及文件树的 `data-files-body` 标记；这些标记缺失时侧栏划词会静默失效，会话内划词不受影响。使用 DSH `0.1.0-rc.6` 客户端包进行类型检查，同时兼容 DSH `0.2.0-rc.2` 的会话选择接口与独立 snapshot store 模块。启用范围设置页在运行时使用 DSH 0.3.0 的 `ctx.configForms` 与 `settings.section` 插槽，缺失这些能力时自动退回默认全部启用。新版通过 `uiSession.adapter.current` 获取当前会话，旧版保留 `sessions.list.current` 回退。DSH 0.2 的输入框是 Lexical 富文本，Enter 与发送按钮都走包内部的 keyboard 门面（`keyboard.submit(mode, source)`）而不是 `inputActions.submit`，且该门面明确不跨插件边界，因此插件在**捕获阶段**拦截 `keydown`（Enter）与 `click`（发送按钮），在调用方读取草稿之前把结构化上下文写进输入框；发送按钮通过 `[data-composer-card]` 作用域内以 `_primary` 结尾的类名识别。
 
 **侧栏网页标注仅桌面端可用。** DSH 桌面端用 Electron `<webview>` 渲染侧栏网页，插件可通过 `webview.executeJavaScript` 注入选择器脚本（不受页面 CSP 限制），结果经 `console-message` 事件回传，不需要 preload 或 IPC 权限；而纯 `dsh web` 用的是跨域 `<iframe>`，父页面无法访问其 DOM，因此浏览器模式下不会出现标注按钮。侧栏浏览器没有暴露插件插槽，标注按钮通过 DOM 注入到 `[class*="_addressBox"]` 之后，并用节流的 MutationObserver 在重渲染后重新挂载。
 

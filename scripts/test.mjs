@@ -112,7 +112,7 @@ assert.match(clientSource, /data-files-path/)
 assert.match(clientSource, /data-review-file/)
 assert.match(clientSource, /addPendingComment\(target, text, input\.value, source\)/)
 assert.match(clientSource, /\(currentSessionId\(ctx\) as SessionId \| undefined\) \?\? sessionId/)
-assert.match(clientSource, /show\(context\.text, context\.rect, context\.source\)/)
+assert.match(clientSource, /show\(context\.text, context\.rect, context\.scope, context\.source\)/)
 assert.match(clientSource, /\.dqt-popup-source\{/)
 assert.match(clientSource, /\.dqt-detail-source\{/)
 
@@ -234,4 +234,92 @@ assert.doesNotMatch(clientSource, /function isChinese\(\): boolean \{/)
 assert.match(clientSource, /installBrowserAnnotator\(/)
 assert.match(clientSource, /addPendingComment\(sessionId as SessionId, selectedText, userComment, source\)/)
 
+// Enable-scope settings: Host Config carries three live booleans, the browser
+// half reads them through ctx.configForms, gates both selection surfaces, and
+// registers its own settings page under `settings.section`.
+const preferencesSource = readFileSync(join(process.cwd(), 'src/client/preferences.ts'), 'utf8')
+const preferencesJs = ts.transpileModule(preferencesSource, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText
+const preferences = await import(`data:text/javascript;base64,${Buffer.from(preferencesJs).toString('base64')}`)
+assert.equal(preferences.SETTINGS_NAMESPACE, 'multi-selection-comments')
+assert.deepEqual([...preferences.SCOPE_KEYS], ['chat', 'sidebar', 'browser'])
+assert.deepEqual(preferences.DEFAULT_SCOPE_PREFERENCES, { chat: true, sidebar: true, browser: true })
+assert.deepEqual(preferences.normalizeScopePreferences({ chat: false, extra: 'ignored' }), { chat: false, sidebar: true, browser: true })
+assert.deepEqual(preferences.normalizeScopePreferences(null), { chat: true, sidebar: true, browser: true })
+assert.deepEqual(preferences.normalizeScopePreferences({ chat: 'yes', sidebar: 0, browser: false }), { chat: true, sidebar: true, browser: false })
+assert.deepEqual(preferences.scopePreferencesFromSnapshot({ status: 'loading', value: { chat: false }, writable: true }), { chat: true, sidebar: true, browser: true })
+assert.deepEqual(preferences.scopePreferencesFromSnapshot({ status: 'unavailable', value: { chat: false }, writable: true }), { chat: true, sidebar: true, browser: true })
+assert.deepEqual(preferences.scopePreferencesFromSnapshot({ status: 'ready', value: { chat: false, browser: false }, writable: true }), { chat: false, sidebar: true, browser: false })
+
+// Host half: validate the real Config schema built from the installed
+// schemastery so a missing `.volatile()` or default cannot slip through.
+const serverSource = readFileSync(join(process.cwd(), 'src/server/index.ts'), 'utf8')
+const { createRequire } = await import('node:module')
+const requireFromTest = createRequire(import.meta.url)
+const serverJs = ts.transpileModule(serverSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+}).outputText
+const serverModule = { exports: {} }
+new Function('require', 'module', 'exports', serverJs)(requireFromTest, serverModule, serverModule.exports)
+const { Config } = serverModule.exports
+const configJson = Config.toJSON()
+const configText = JSON.stringify(configJson)
+assert.match(configText, /"volatile":true/)
+const rootRef = configJson.refs[String(configJson.uid)]
+for (const fieldName of ['chat', 'sidebar', 'browser']) {
+  const ref = configJson.refs[String(rootRef.dict[fieldName])]
+  assert.equal(ref.type, 'boolean', `${fieldName} must be a boolean`)
+  assert.equal(ref.meta.default, true, `${fieldName} must default to enabled`)
+  assert.equal(ref.meta.volatile, true, `${fieldName} must be live-editable`)
+}
+const resolvedDefaults = Config({})
+assert.equal(resolvedDefaults.chat.get(), true)
+assert.equal(resolvedDefaults.sidebar.get(), true)
+assert.equal(resolvedDefaults.browser.get(), true)
+assert.equal(Config({ chat: false, browser: false }).chat.get(), false)
+assert.equal(Config({ chat: false, browser: false }).sidebar.get(), true)
+assert.match(serverSource, /export const Config = z\.object\(/)
+assert.match(serverSource, /ctx\.inject\(\['settings'\]/)
+assert.match(serverSource, /settings\.configure\(\{ auto: false \}, ctx\.fiber\)/)
+
+assert.match(clientSource, /ctx\.inject\(\['configForms'\]/)
+assert.match(clientSource, /SETTINGS_NAMESPACE/)
+assert.match(clientSource, /scopePreferencesFromSnapshot\(form\.getSnapshot\(\)\)/)
+assert.match(clientSource, /form\.subscribe\(syncPreferences\)/)
+assert.match(clientSource, /activeScopePreferences = \{ \.\.\.DEFAULT_SCOPE_PREFERENCES \}/)
+assert.match(clientSource, /scopeEnabled\('browser'\)/)
+assert.match(clientSource, /if \(context && enabled\(context\.scope\)\) show\(context\.text, context\.rect, context\.scope, context\.source\)/)
+assert.match(clientSource, /if \(popup !== null && popupScope !== null && !enabled\(popupScope\)\) dismiss\(\)/)
+assert.match(clientSource, /name: 'settings\.section'/)
+assert.match(clientSource, /id: 'multi-selection-comments'/)
+assert.match(clientSource, /hooks: \{ scopePreferences: form \}/)
+assert.match(clientSource, /setScope: \(scope: ScopeKey, enabled: boolean\) => form\.set\(scope, enabled\)/)
+// Scope gating only suppresses where a comment can start; sent-message chips
+// stay unconditional so already-sent envelopes never leak as raw XML again.
+assert.match(clientSource, /ctx\.effect\(\(\) => installSentEnvelopeFallback\(\)/)
+
+const settingsSource = readFileSync(join(process.cwd(), 'src/client/settings-section.tsx'), 'utf8')
+assert.match(settingsSource, /export function ScopeSettingsSection/)
+assert.match(settingsSource, /role="switch"/)
+assert.match(settingsSource, /aria-checked=\{checked\}/)
+assert.match(settingsSource, /disabled=\{locked\}/)
+assert.match(settingsSource, /setScope\(scope, enabled\)\.then/)
+assert.match(settingsSource, /role="alert"/)
+for (const title of ['对话消息', '侧栏文件', '侧栏浏览器']) {
+  assert.ok(settingsSource.includes(title), `settings copy is missing ${title}`)
+}
+assert.match(settingsSource, /\.dqt-scope-switch\[aria-checked="true"\]/)
+assert.match(settingsSource, /var\(--dsw-alias-brand-primary/)
+assert.match(settingsSource, /type ConfigFormSnapshotLike/)
+
+// Browser annotator: the toolbar button follows the scope live and the guest
+// picker is turned off when the scope goes away.
+assert.match(browserSource, /isEnabled: \(\) => boolean = \(\) => true/)
+assert.match(browserSource, /if \(!isEnabled\(\)\) return/)
+assert.match(browserSource, /if \(state\.enabled\) \{\s*\n\s*state\.enabled = false/)
+assert.match(browserSource, /state\.button\.remove\(\)/)
+assert.match(browserSource, /refresh: scan/)
+assert.match(browserSource, /dispose: \(\) => \{/)
+assert.doesNotMatch(browserSource, /^\s*return \(\) => \{\s*\n\s*disposed = true/m)
 console.log('selection comment formatting tests passed')

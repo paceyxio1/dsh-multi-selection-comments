@@ -368,11 +368,19 @@ async function callGuest(frame: WebviewLike, code: string): Promise<boolean> {
   }
 }
 
+export interface BrowserAnnotatorHandle {
+  /** Remove the toolbar button, its listeners and host styles. */
+  dispose(): void
+  /** Re-evaluate the enable scope: hide the button or re-attach it. */
+  refresh(): void
+}
+
 export function installBrowserAnnotator(
   currentSession: () => string | undefined,
   addComment: (sessionId: string, selectedText: string, userComment: string, source: string) => void,
-): () => void {
-  if (typeof document === 'undefined') return () => {}
+  isEnabled: () => boolean = () => true,
+): BrowserAnnotatorHandle {
+  if (typeof document === 'undefined') return { dispose: () => {}, refresh: () => {} }
 
   const states = new WeakMap<Element, FrameState>()
   let timer = 0
@@ -403,6 +411,7 @@ export function installBrowserAnnotator(
   }
 
   const toggle = async (frame: WebviewLike, state: FrameState) => {
+    if (!isEnabled()) return
     if (state.enabled) {
       state.enabled = false
       reflect(state)
@@ -424,6 +433,9 @@ export function installBrowserAnnotator(
   }
 
   const onConsole = (event: Event) => {
+    // A guest page can still report an annotation that was open when the scope
+    // was switched off; ignore anything arriving while the scope is off.
+    if (!isEnabled()) return
     const carrier = event as Event & { message?: unknown; detail?: { message?: unknown } }
     const raw = typeof carrier.message === 'string'
       ? carrier.message
@@ -458,8 +470,18 @@ export function installBrowserAnnotator(
   }
 
   const ensureButton = (frame: WebviewLike) => {
+    if (!isEnabled()) return
     const known = states.get(frame)
-    if (known && known.button.isConnected) return
+    if (known) {
+      if (known.button.isConnected) return
+      // The scope may have been switched off and on again (or the toolbar
+      // re-rendered): put the same button back without re-binding listeners.
+      const chrome = browserChromeFor(frame)
+      if (chrome === null) return
+      reflect(known)
+      chrome.anchor.insertAdjacentElement('afterend', known.button)
+      return
+    }
     const chrome = browserChromeFor(frame)
     if (chrome === null) return
 
@@ -494,9 +516,24 @@ export function installBrowserAnnotator(
   const scan = () => {
     lastScan = Date.now()
     if (disposed) return
-    for (const frame of Array.from(document.querySelectorAll<WebviewLike>(FRAME_SELECTOR))) {
-      ensureButton(frame)
+    const frames = Array.from(document.querySelectorAll<WebviewLike>(FRAME_SELECTOR))
+    if (!isEnabled()) {
+      // Scope off: remove the button and make an active guest picker inert.
+      for (const frame of frames) {
+        const state = states.get(frame)
+        if (state === undefined) continue
+        if (state.enabled) {
+          state.enabled = false
+          reflect(state)
+          if (state.injected) {
+            void callGuest(frame, `window.${ANNOTATOR_FLAG} && window.${ANNOTATOR_FLAG}.setEnabled(false)`)
+          }
+        }
+        state.button.remove()
+      }
+      return
     }
+    for (const frame of frames) ensureButton(frame)
   }
 
   // The toolbar belongs to another plugin, so the button is re-asserted after
@@ -514,13 +551,16 @@ export function installBrowserAnnotator(
   const observer = new MutationObserver(schedule)
   observer.observe(document.body, { childList: true, subtree: true })
 
-  return () => {
-    disposed = true
-    if (timer !== 0) window.clearTimeout(timer)
-    observer.disconnect()
-    for (const button of Array.from(document.querySelectorAll<HTMLElement>(`[${BUTTON_ATTR}]`))) {
-      button.remove()
-    }
-    document.getElementById(HOST_STYLE_ID)?.remove()
+  return {
+    dispose: () => {
+      disposed = true
+      if (timer !== 0) window.clearTimeout(timer)
+      observer.disconnect()
+      for (const button of Array.from(document.querySelectorAll<HTMLElement>(`[${BUTTON_ATTR}]`))) {
+        button.remove()
+      }
+      document.getElementById(HOST_STYLE_ID)?.remove()
+    },
+    refresh: scan,
   }
 }

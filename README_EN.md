@@ -33,6 +33,7 @@ Select several passages from an AI's final response—or from a file preview ope
 - Render sent comments as a right-aligned annotation capsule instead of exposing raw XML.
 - Trigger only in final AI output; ignore Think reasoning, tool output, user messages, inputs, editable regions, and steering messages.
 - Follow the DSH page language for Chinese and English UI labels.
+- Enable or disable commenting per surface in DSH Settings → Selection comments: Chat messages, Sidebar files, and Sidebar browser.
 
 ## Windows Installation
 
@@ -75,6 +76,20 @@ When upgrading from `dsh-plugin-quote-to-chat`, uninstall the legacy plugin in D
 
 The plugin serializes the independent comments as structured context internally, while the transcript shows only an expandable annotation capsule.
 
+### Enable-scope settings
+
+Open DSH Settings → Selection comments to switch three scopes on or off (DSH 0.3.0 or newer):
+
+| Option | Effect |
+| --- | --- |
+| Chat messages | Selecting text in AI replies opens the comment box |
+| Sidebar files | Selecting text in Sidebar file previews, change reviews, and the file tree opens the comment box |
+| Sidebar browser | Shows the annotate button beside the address bar on pages opened in the Sidebar browser |
+
+- All three are on by default, matching earlier releases.
+- Changes apply immediately without a restart and are stored in DSH's Host settings document (the `chat`, `sidebar`, and `browser` fields of the `multi-selection-comments` plugin entry), shared by the desktop and Web clients.
+- Turning a scope off only stops **starting** new comments there; annotation capsules on already-sent messages, transcript rendering, and pending capsules above the composer keep working, and anything already added can still be sent.
+- The page relies on the `configForms` settings service introduced in DSH 0.3.0. Older DSH builds show no page and keep all three scopes enabled.
 ### Annotating a Sidebar web page
 
 1. Open a page in the Sidebar browser; a chat-bubble icon appears beside the address bar (desktop build only).
@@ -101,7 +116,7 @@ Build artifacts are `dist/index.js` (server entry) and `client.js` (DSH Web clie
 
 ## Compatibility
 
-The plugin uses DSH Web's `conversation.input.dock` slot and relies on the `data-conversation-scroll` and `data-chat-flow-kind` markers in the conversation DOM. Sidebar commenting relies on the right Sidebar preview markers `data-document-preview`, `data-textpreview-body`, `data-document-markdown`, `data-code-preview`, `data-html-preview`, and `data-image-preview`, the change review markers `data-changes-review`, `data-review-view`, and `data-diff-line`, plus `data-files-body` for the workspace file tree; if those markers disappear, Sidebar commenting silently stops working while transcript commenting is unaffected. It is type-checked against the DSH `0.1.0-rc.6` client packages.
+The plugin uses DSH Web's `conversation.input.dock` slot and relies on the `data-conversation-scroll` and `data-chat-flow-kind` markers in the conversation DOM. Sidebar commenting relies on the right Sidebar preview markers `data-document-preview`, `data-textpreview-body`, `data-document-markdown`, `data-code-preview`, `data-html-preview`, and `data-image-preview`, the change review markers `data-changes-review`, `data-review-view`, and `data-diff-line`, plus `data-files-body` for the workspace file tree; if those markers disappear, Sidebar commenting silently stops working while transcript commenting is unaffected. It is type-checked against the DSH `0.1.0-rc.6` client packages. The enable-scope settings page uses the DSH 0.3.0 `ctx.configForms` service and `settings.section` slot at runtime, and falls back to every scope enabled when they are absent.
 
 DSH 0.2 compatibility: the selected session is read from `uiSession.adapter.current`, with a `sessions.list.current` fallback for DSH 0.1. The client loader supports both the standalone snapshot store module and the older client runtime export.
 
